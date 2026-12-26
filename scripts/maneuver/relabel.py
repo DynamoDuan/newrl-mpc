@@ -85,7 +85,7 @@ def relabel(source, suffix):
         if not complete:
             assert torch.isfinite(r).all()
         elif suffix == 'Sparse':
-            assert not r[:-1].any() and (r[-1] == mdp.rewards[key].range[1]).all()
+            assert not r[:-1].any() and (r[-1] == mdp.rewards[key].step_bounds[1]).all()
         else:
             assert r[:-1].any()
             assert check.storage['return_to_go'][0, :, groups.index(key)].abs().max() < 1e-5

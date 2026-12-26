@@ -214,7 +214,7 @@ class CommandMPC:
         # costs (all at most zero) would then score ending, falling included,
         # above carrying on. Score every step after an ending at the worst
         # reward the task can give, from the bounds its terms declare.
-        self._floor = sum(group.range[0] for group in self.planner.mdp.rewards.values())
+        self._floor = sum(group.step_bounds[0] for group in self.planner.mdp.rewards.values())
         if not torch.isfinite(torch.tensor(self._floor)):
             raise ValueError(
                 "Planning needs every reward term to declare a finite lower bound, "

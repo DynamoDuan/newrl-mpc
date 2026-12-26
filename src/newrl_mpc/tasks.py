@@ -17,7 +17,7 @@ from newrl.assets.robots.g1 import assetx_g1
 from newrl.core.configs import EnvironmentConfig
 from newrl.mdp.actions.joint import JointPosition
 from newrl.mdp.observations import JointPosition as JointPositionObservation
-from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
+from newrl.core.mdp import MDP, ObservationGroup, RewardBounds, RewardGroup
 from newrl.solver_adapters import MujocoSimConfig
 from newrl.utils.config import runtime_field
 from newrl.core.terrain import TerrainConfig
@@ -132,8 +132,8 @@ class StateTracking:
         return frozenset(fields | ({(self.box, "body_pose_w")} if self.box else set()))
 
     @property
-    def range(self) -> tuple[float, float]:
-        return -inf, 0.0
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(-inf, 0.0)
 
     def _initialize(self, scene: "Scene") -> Self:
         (index,), _ = scene.entities[self.robot].find_bodies(self.root_body)
@@ -177,8 +177,8 @@ class SiteTracking:
         return frozenset({(self.robot, "body_pose_w")})
 
     @property
-    def range(self) -> tuple[float, float]:
-        return -inf, 0.0
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(-inf, 0.0)
 
     def _initialize(self, scene: "Scene") -> Self:
         entity = scene.entities[self.robot]
@@ -228,8 +228,8 @@ class FootLanding:
         return frozenset({(self.robot, "body_pose_w")})
 
     @property
-    def range(self) -> tuple[float, float]:
-        return -inf, inf
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(-inf, inf)
 
     def _initialize(self, scene: "Scene") -> Self:
         entity = scene.entities[self.robot]
