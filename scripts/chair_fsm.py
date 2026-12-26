@@ -4,49 +4,55 @@ The trained SpotArmLoco controller walks and holds the arm. This script writes
 only its commands: base velocity and arm joint targets. Arm targets come from
 inverse kinematics on gripper poses. Every world runs its own state machine:
 
-    SETTLE -> APPROACH -> PREGRASP -> REACH -> CLOSE -> DRAG -> LOWER -> RELEASE -> DONE
-                 ^------------- RETRY (missed or lost grip) ---------|
+    APPROACH -> PREGRASP -> REACH -> CLOSE -> DRAG -> LOWER -> RELEASE -> DONE
+    ^------------ RETRY (missed or lost grip) ---------|
+
+After the gripper lets go, RELEASE backs the base away until the robot has had
+no contact with the chair for 0.5 s before entering DONE.
 
 Each world samples its grasp site (seat front, seat sides, backrest rail or
-one of the four legs) and
-its settings (stand-off, speeds, grip depth, lift) from ranges, and half the
-worlds pinch a chair leg rather than a seat edge, so one run of N worlds both
-searches the settings and produces varied trajectories.
+one of the four legs) and its settings (stand-off, speeds, grip depth, lift)
+from configured portions and ranges. ``--site-portions`` sets the mixture,
+for example ``seat_front=1`` for a single-strategy dataset or
+``plate=0.7,leg=0.3``. Exact site names, ``plate``, ``seat`` and ``leg`` are
+accepted. A world keeps the same sampled strategy and grasp site on retries.
 
 Writes under ``--out``:
 
 * ``results.json``: every world's settings and outcome, plus success rates by
   grasp edge and by setting tercile;
 * ``run.mp4`` and ``strip.jpg`` with ``--viewer mp4``: all worlds side by side;
-* ``trajectories.pt`` with ``--save-trajectories``: per-step action (the command
-  vector, in ``MDP.command_fields`` order), phase,
-  base, chair and gripper poses for every world.
+* ``trajectories.pt`` with ``--save-trajectories``: per-control-step named
+  observation blocks, action (the command vector, in ``MDP.command_fields``
+  order) and valid mask for every successful world. With ``--total-success N``
+  batches run until N successful trials are collected and only those are merged.
 
-    python scripts/chair_fsm.py CHECKPOINT [--num-envs 16] [--steps 1500] [--seed 0]
+    python scripts/chair_fsm.py [CHECKPOINT] [--num-envs 16] [--steps 1500] [--seed 0]
+        [--save-trajectories] [--total-success N]
 """
 
 import argparse
 import math
 import os
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+from tqdm import tqdm
 
 from newrl.algos.rollout import learner_reset
 from newrl.control import load_controller
-from newrl.core.env import StatefulEnvironment
-from newrl.sensors import ContactSensorConfig
-from newrl.tasks.drive import CHAIR, SpotArmChairDrag
+from newrl.tasks.drive import CHAIR
+from newrl.tasks.spot import SpotDragChair, flatten_blocks, layout_from_blocks
 from newrl.utils.math import quat_rotate, quat_rotate_inverse, quat_yaw
 from newrl.visualizations.configs import Mp4ViewerConfig, viewer_world_offsets
 from newrl_mpc.arm import GRAVITY, ArmIK, ArmKinematics, Commands, planar, wrap
 from newrl_mpc.cameras import CameraRecorder
 from newrl_mpc.report import frame_strip, write_results
 
-PHASES = ("settle", "approach", "pregrasp", "reach", "close", "drag", "lower", "release", "done", "fail")
-SETTLE, APPROACH, PREGRASP, REACH, CLOSE, DRAG, LOWER, RELEASE, DONE, FAIL = range(len(PHASES))
+PHASES = ("approach", "pregrasp", "reach", "close", "drag", "lower", "release", "done", "fail")
+APPROACH, PREGRASP, REACH, CLOSE, DRAG, LOWER, RELEASE, DONE, FAIL = range(len(PHASES))
 
 GRASP_CENTER = (0.21, 0.0, 0.008)
 """Where a gripped part's centre goes, in the wrist (``arm_link_wr1``) frame,
@@ -67,6 +73,10 @@ fingertips, so a fast close shoves the chair over."""
 BACK_OFF_TIME = 1.0
 """Seconds a regrasp spends opening and stepping back before the arm stows,
 so stowing does not drag the chair up with it."""
+RELEASE_OPEN_TIME = 0.5
+"""Seconds the gripper opens at the lowered grip before the base backs away."""
+RETREAT_CLEAR_TIME = 0.5
+"""Seconds the final retreat must stay free of robot-chair contact to finish."""
 STOW = (0.0, -1.9, 1.8, 0.0, -1.2, 0.0)
 """Arm raised while walking: the gripper about 0.8 m above the base, clear of
 the chair top. The trained arm ranges cannot fold the arm closer than about
@@ -150,41 +160,70 @@ def chair_sites(chair) -> tuple[Site, ...]:
     return tuple(sites)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("checkpoint")
-    parser.add_argument("--num-envs", type=int, default=16)
-    parser.add_argument("--steps", type=int, default=2500)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=False,
-                        help="make the simulator repeat bit for bit from run to run")
-    parser.add_argument("--retries", type=int, default=2, help="regrasps allowed before failing")
-    parser.add_argument("--viewer", choices=("none", "mp4"), default="mp4")
-    parser.add_argument("--cameras", choices=("none", "rgb", "depth", "rgbd"), default="none",
-                        help="mount head and wrist cameras and record their frames")
-    parser.add_argument("--save-trajectories", action="store_true")
-    parser.add_argument("--out", default="recordings/chair_fsm")
-    args = parser.parse_args()
-    outputs = {"none": (), "rgb": ("rgb",), "depth": ("depth",), "rgbd": ("rgb", "depth")}[args.cameras]
-    out = Path(args.out) / f"seed{args.seed}"
-    out.mkdir(parents=True, exist_ok=True)
+def parse_site_portions(
+    spec: str | None, sites: tuple[Site, ...],
+) -> tuple[tuple[str, ...], tuple[tuple[int, ...], ...], torch.Tensor]:
+    """Resolve strategy portions into names, allowed site indices and weights.
 
-    task = SpotArmChairDrag(history=4, episode_steps=args.steps + 1, cameras=outputs)
-    task.mdp.seed = args.seed
-    task.object_seed = args.seed
-    task.num_envs = args.num_envs
-    task.deterministic = args.deterministic
-    task = replace(task, sensors={
-        **task.sensors, "chair_touch": ContactSensorConfig("robot", ".*", counterpart="chair"),
+    ``spec`` is comma-separated ``name=weight`` (or ``name=weight%``). Names are
+    exact site names plus the groups ``seat``, ``plate`` and ``leg``. ``None``
+    keeps the original 50/50 plate/leg split.
+    """
+    available = {
+        site.name: (index,) for index, site in enumerate(sites)
+    }
+    available.update({
+        "seat": tuple(i for i, site in enumerate(sites) if site.name.startswith("seat_")),
+        "plate": tuple(i for i, site in enumerate(sites) if not site.post),
+        "leg": tuple(i for i, site in enumerate(sites) if site.post),
     })
-    task.output_physical_fields = (
-        *task.output_physical_fields,
-        ("robot", "body_pose_w"), ("robot", "joint_pos"), ("chair", "body_pose_w"),
-        ("chair_touch", "loaded"),
+    entries: dict[str, float] = {}
+    if spec is None:
+        entries = {"plate": 1.0 - POST_SHARE, "leg": POST_SHARE}
+    else:
+        for item in spec.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" not in item:
+                raise ValueError(f"site portion {item!r} must be name=weight")
+            name, raw = (part.strip() for part in item.split("=", 1))
+            if name not in available:
+                choices = ", ".join(sorted(available))
+                raise ValueError(f"unknown strategy {name!r}; choose from {choices}")
+            weight = float(raw[:-1]) / 100.0 if raw.endswith("%") else float(raw)
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError(f"portion for {name!r} must be finite and nonnegative")
+            entries[name] = entries.get(name, 0.0) + weight
+    entries = {name: weight for name, weight in entries.items() if weight > 0}
+    if not entries:
+        raise ValueError("site portions must contain at least one positive weight")
+    names = tuple(entries)
+    indices = tuple(available[name] for name in names)
+    weights = torch.tensor([entries[name] for name in names], dtype=torch.float32)
+    return names, indices, weights
+
+
+def run_batch(args, out: Path, *, write_trajectory: bool = True, desc: str = "steps") -> dict:
+    outputs = {"none": (), "rgb": ("rgb",), "depth": ("depth",), "rgbd": ("rgb", "depth")}[args.cameras]
+    out.mkdir(parents=True, exist_ok=True)
+    sites = chair_sites(CHAIR)
+    strategy_names, strategy_sites, strategy_weights_cpu = parse_site_portions(
+        getattr(args, "site_portions", None), sites,
     )
-    env = StatefulEnvironment(task)
+
+    spec = SpotDragChair(env_history=args.history)
+    env = spec.make_env(
+        num_envs=args.num_envs,
+        episode_steps=args.steps + 1,
+        cameras=outputs,
+        seed=args.seed,
+        deterministic=args.deterministic,
+        perturb=True,
+    )
     frames = CameraRecorder(env, out, args.steps) if outputs else None
-    controller = load_controller(args.checkpoint, env)
+    checkpoint = Path(args.checkpoint) if args.checkpoint else spec.controller
+    controller = load_controller(str(checkpoint), env)
     device, n, dt = env.device, args.num_envs, env.control_dt
     robot = env.scene.entities["robot"]
     (base_body,), _ = robot.find_bodies("base_link")
@@ -200,7 +239,6 @@ def main() -> None:
     arm = ArmKinematics(env, GRASP_CENTER)
     ik = ArmIK(arm, n)
     commands = Commands(env, arm_rate=ARM_RATE)
-    sites = chair_sites(CHAIR)
     site_point = torch.tensor([s.point for s in sites], device=device)
     site_inward = torch.tensor([s.inward for s in sites], device=device)
     site_normal = torch.tensor([s.normal for s in sites], device=device)
@@ -215,11 +253,20 @@ def main() -> None:
         for name, (low, high) in SETTINGS.items()
     }
 
-    prefer_post = torch.rand(n, device=device, generator=generator) < POST_SHARE
+    strategy_weights = strategy_weights_cpu.to(device)
+    strategy_index = torch.multinomial(
+        strategy_weights, n, replacement=True, generator=generator,
+    )
+    allowed_sites = torch.zeros(
+        (len(strategy_names), len(sites)), dtype=torch.bool, device=device,
+    )
+    for index, choices in enumerate(strategy_sites):
+        allowed_sites[index, list(choices)] = True
 
-    phase = torch.full((n,), SETTLE, device=device)
+    phase = torch.full((n,), APPROACH, device=device)
     phase_steps = torch.zeros(n, dtype=torch.long, device=device)
     settled_steps = torch.zeros(n, dtype=torch.long, device=device)
+    clear_steps = torch.zeros(n, dtype=torch.long, device=device)
     site = torch.zeros(n, dtype=torch.long, device=device)
     retries = torch.zeros(n, dtype=torch.long, device=device)
     q_arm = stow.expand(n, 6).clone()
@@ -236,7 +283,7 @@ def main() -> None:
     max_error = torch.zeros(n, device=device)
     site_log: list[list[str]] = [[] for _ in range(n)]
     touch_steps = torch.zeros(n, len(link_names), device=device)
-    trajectory, actions = [], []
+    observations, action_steps, valid_steps = [], [], []
 
     def chair_frame(state):
         pose = state["chair", "body_pose_w"][:, chair_body]
@@ -269,6 +316,7 @@ def main() -> None:
         ids = mask.nonzero().flatten()
         base = state["robot", "body_pose_w"][:, base_body]
         count = len(sites)
+        allowed = allowed_sites[strategy_index[ids]]
         scores = []
         for index in range(count):
             # The solver is sized for every world, so all are scored and the
@@ -289,10 +337,9 @@ def main() -> None:
             misalign = wrap(heading - approach).abs()
             misalign = torch.where(to_standoff.norm(dim=-1) < 0.3, torch.zeros_like(misalign), misalign)
             noise = settings["site_noise"][ids] * torch.randn(len(ids), device=device, generator=generator)
-            wanted = prefer_post[ids] == bool(site_post[index])
             score = (misalign + noise
                      + torch.where(error > 0.03, torch.full_like(error, 1e3), torch.zeros_like(error))
-                     + torch.where(wanted, torch.zeros_like(error), torch.full_like(error, 10.0)))
+                     + torch.where(allowed[:, index], torch.zeros_like(error), torch.full_like(error, 1e6)))
             scores.append(score)
         site[ids] = torch.stack(scores, -1).argmin(-1)
         for world in ids.tolist():
@@ -317,12 +364,18 @@ def main() -> None:
             viewer.end_frame()
 
     record(0)
-    goal = env.mdp_state["goal_xy"].clone()
+    select_sites(output["physical_state"], torch.ones(n, dtype=torch.bool, device=device))
+    goal = spec.initial_goal(env)
     start_distance = (goal - chair_frame(output["physical_state"])[0][:, :2]).norm(dim=-1)
+    if args.save_trajectories:
+        reader = spec.reader(env)
+        layout = layout_from_blocks(reader(output, goal))
     print(f"{n} worlds: chair {start_distance.mean():.2f} m from its goal on average")
     steps = 0
+    bar = tqdm(total=args.steps, desc=desc, unit="step", leave=False, dynamic_ncols=True)
     try:
         for step in range(args.steps):
+            bar.update(1)
             state = output["physical_state"]
             if frames is not None:
                 frames.record(output, step)
@@ -351,10 +404,6 @@ def main() -> None:
             for world in toppled.nonzero().flatten().tolist():
                 fail_reason[world] = f"chair toppled during {PHASES[int(phase[world])]}"
             enter(toppled, FAIL)
-
-            settle = (phase == SETTLE) & (phase_steps * dt >= 0.5)
-            select_sites(state, settle)
-            enter(settle, APPROACH)
 
             point, inward, normal, heading = world_site(state, site, settings["grip_depth"])
             target_xy, target_yaw = standoff_pose(point, heading, settings["standoff"])
@@ -424,10 +473,18 @@ def main() -> None:
                 fail_reason[world] = "lost the grip" if bool(lost[world]) else "missed the grasp"
             enter(exhausted, FAIL)
             again = retry & ~exhausted
-            select_sites(state, again)
+            # Retries keep the world's original strategy sample and exact site.
+            for world in again.nonzero().flatten().tolist():
+                site_log[world].append(sites[int(site[world])].name)
             enter(again, APPROACH)
 
-            released = (phase == RELEASE) & (phase_steps * dt >= 1.5)
+            # The final retreat backs off after the gripper opens, and only
+            # finishes once every robot link has been clear of the chair for
+            # RETREAT_CLEAR_TIME continuously.
+            retreating = (phase == RELEASE) & (phase_steps * dt >= RELEASE_OPEN_TIME)
+            clear = retreating & ~touching.bool().any(dim=-1)
+            clear_steps = torch.where(clear, clear_steps + 1, torch.zeros_like(clear_steps))
+            released = (phase == RELEASE) & (clear_steps * dt >= RETREAT_CLEAR_TIME)
             enter(released, DONE)
 
             # --- commands --------------------------------------------------
@@ -490,12 +547,13 @@ def main() -> None:
 
             # Lower and release: the arm returns to the unlifted grip pose, closed,
             # then opens there and stays while the base backs the open gripper off
-            # the edge; stowing any earlier sweeps the jaws up through the plate.
+            # the edge into the contact-free final retreat; stowing any earlier
+            # sweeps the jaws up through the plate.
             lowering = phase == LOWER
             releasing = phase == RELEASE
             arm_target = torch.where((lowering | releasing)[:, None], q_arm, arm_target)
             finger_target = torch.where(lowering, torch.full_like(finger_target, GRIPPER_CLOSED), finger_target)
-            velocity = torch.where((releasing & (phase_steps * dt >= 0.5))[:, None],
+            velocity = torch.where((releasing & (phase_steps * dt >= RELEASE_OPEN_TIME))[:, None],
                                    torch.tensor((-0.3, 0.0, 0.0), device=device).expand(n, 3), velocity)
 
             # Gravity feedforward: offset the joint targets so the drives hold the
@@ -504,34 +562,36 @@ def main() -> None:
             arm_command = torch.cat((arm_target + arm.gravity_offset(joint_goal, gravity), finger_target[:, None]), -1)
             row = commands.apply(carry.clone(), velocity, arm_command)
             if args.save_trajectories:
-                actions.append(commands.action(row))
+                observation = flatten_blocks(reader(output, goal), layout)
+                observations.append(observation.detach().cpu())
+                action_steps.append(commands.action(row).detach().cpu())
+                valid_steps.append((phase < DONE).detach().cpu())
             output = env.step_(controller.act(row, deterministic=True))["next"]
             carry = output.select(*carry.keys())
             phase_steps += 1
             steps = step + 1
             record(steps)
-            if args.save_trajectories:
-                trajectory.append(torch.cat((
-                    phase[:, None].float(), base, chair_position, chair_quat, measured, arm_goal,
-                ), -1))
             if not bool((phase < DONE).any()):
                 break
     finally:
+        bar.close()
         if viewer is not None:
             viewer.close()
         if frames is not None:
             frames.close(steps)
 
-    state = output["physical_state"]
-    final_distance = (goal - chair_frame(state)[0][:, :2]).norm(dim=-1)
-    success = (phase == DONE) & (final_distance < GOAL_TOLERANCE + 0.05)
+    task_metrics = spec.metrics(output, env.mdp_state, goal)
+    success = task_metrics["success"] & (phase == DONE)
+    final_distance = task_metrics["final_distance"]
     worlds = []
     for world in range(n):
         worlds.append({
             "world": world,
             "settings": {name: float(value[world]) for name, value in settings.items()},
+            "strategy": strategy_names[int(strategy_index[world])],
             "sites": site_log[world],
-            "grasps": "leg" if bool(prefer_post[world]) else "plate",
+            "site": sites[int(site[world])].name,
+            "grasps": "leg" if bool(site_post[int(site[world])]) else "plate",
             "success": bool(success[world]),
             "phase": PHASES[int(phase[world])],
             "fail_reason": fail_reason[world] or None,
@@ -566,14 +626,23 @@ def main() -> None:
             key = row["fail_reason"] or f"unfinished ({row['phase']})"
             reasons[key] = reasons.get(key, 0) + 1
     results = {
-        "task": task.name,
+        "task": spec.name,
         "seed": args.seed,
-        "checkpoint": Path(args.checkpoint).name,
+        "checkpoint": checkpoint.name,
+        "history": args.history,
+        "site_portions": {
+            name: float(weight)
+            for name, weight in zip(strategy_names, strategy_weights.tolist())
+        },
         "num_envs": n,
         "steps": steps,
         "seconds": steps * dt,
         "summary": {
             "success_rate": float(success.float().mean()),
+            "strategy_counts": {
+                name: int((strategy_index == index).sum())
+                for index, name in enumerate(strategy_names)
+            },
             "by_last_site": {k: {"worlds": len(v), "success_rate": sum(v) / len(v)} for k, v in sorted(by_site.items())},
             "failures": reasons,
             "settings_terciles": terciles,
@@ -581,19 +650,26 @@ def main() -> None:
         "worlds": worlds,
     }
     write_results(out / "results.json", results)
-    if args.save_trajectories and trajectory:
-        torch.save({
-            "columns": ["phase", *[f"base_{c}" for c in ("x", "y", "z", "qx", "qy", "qz", "qw")],
-                        "chair_x", "chair_y", "chair_z", "chair_qx", "chair_qy", "chair_qz", "chair_qw",
-                        "grip_x", "grip_y", "grip_z", "target_x", "target_y", "target_z"],
-            "phases": PHASES,
-            "data": torch.stack(trajectory, 1).cpu(),
-            "action": torch.stack(actions, 1).cpu(),
-            "action_fields": commands.fields,
-            "goal": goal.cpu(),
-            "settings": {k: v.cpu() for k, v in settings.items()},
-            "success": success.cpu(),
-        }, out / "trajectories.pt")
+    archive = None
+    if args.save_trajectories and observations:
+        archive = {
+            "task": spec.name,
+            "layout": layout,
+            "site_portions": {
+                name: float(weight)
+                for name, weight in zip(strategy_names, strategy_weights.tolist())
+            },
+            "observation": torch.stack(observations, 1),
+            "action": torch.stack(action_steps, 1),
+            "valid": torch.stack(valid_steps, 1),
+            "joint_names": tuple(joint_names),
+            "action_fields": tuple(commands.fields),
+            "control_dt": float(dt),
+        }
+        if write_trajectory:
+            successful = success.cpu().nonzero().flatten()
+            if len(successful):
+                torch.save(_select_archive(archive, successful), out / "trajectories.pt")
     if viewer is not None:
         frame_strip(out / "run.mp4", out / "strip.jpg")
 
@@ -603,6 +679,134 @@ def main() -> None:
     for reason, count in sorted(reasons.items(), key=lambda kv: -kv[1]):
         print(f"  failed: {reason} x{count}")
     print(f"results: {out}/")
+    return {
+        "success": success.cpu(), "steps": steps, "n": n,
+        "results": results, "trajectory": archive,
+    }
+
+
+_ARCHIVE_KEYS = ("observation", "action", "valid")
+_ARCHIVE_METADATA = ("task", "layout", "site_portions", "joint_names", "action_fields", "control_dt")
+
+
+def _select_archive(archive: dict, ids: torch.Tensor) -> dict:
+    """Keep only selected worlds from one batch's trajectory archive."""
+    selected = dict(archive)
+    for key in _ARCHIVE_KEYS:
+        selected[key] = archive[key][ids]
+    return selected
+
+
+def _merge_archives(chunks: list[dict], *, total_attempts: int, batches: int) -> dict:
+    """Pad batches to a common length and concatenate their successful trials."""
+    if not chunks:
+        raise ValueError("No trajectory chunks to merge")
+    max_steps = max(chunk["observation"].shape[1] for chunk in chunks)
+
+    def pad(tensor: torch.Tensor) -> torch.Tensor:
+        missing = max_steps - tensor.shape[1]
+        if missing == 0:
+            return tensor
+        return torch.cat((tensor, tensor.new_zeros(
+            (tensor.shape[0], missing, *tensor.shape[2:])
+        )), 1)
+
+    first = chunks[0]
+    for chunk in chunks[1:]:
+        for key in _ARCHIVE_METADATA:
+            if chunk[key] != first[key]:
+                raise ValueError(f"Trajectory chunks disagree on {key!r}")
+    merged = {key: first[key] for key in _ARCHIVE_METADATA}
+    for key in _ARCHIVE_KEYS:
+        merged[key] = torch.cat([pad(chunk[key]) for chunk in chunks], 0)
+    merged["total_attempts"] = total_attempts
+    merged["batches"] = batches
+    return merged
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("checkpoint", nargs="?", default=None,
+                        help="frozen SpotArmLoco checkpoint (defaults to the task controller)")
+    parser.add_argument("--history", type=int, default=1,
+                        help="controller observation history length "
+                             "(1 for checkpoint_005000.pt, 4 for checkpoint_002000.pt)")
+    parser.add_argument("--num-envs", type=int, default=16,
+                        help="number of parallel worlds/trials per batch")
+    parser.add_argument("--steps", type=int, default=2500)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=False,
+                        help="make the simulator repeat bit for bit from run to run")
+    parser.add_argument("--retries", type=int, default=2, help="regrasps allowed before failing")
+    parser.add_argument("--viewer", choices=("none", "mp4"), default="mp4")
+    parser.add_argument("--cameras", choices=("none", "rgb", "depth", "rgbd"), default="none",
+                        help="mount head and wrist cameras and record their frames")
+    parser.add_argument("--save-trajectories", action="store_true")
+    parser.add_argument("--site-portions", "--portions", "--strategy-portions",
+                        dest="site_portions", default=None,
+                        help="comma-separated strategy portions, e.g. "
+                             "'seat_front=1' for one strategy or 'seat_front=0.5,leg=0.5'; "
+                             "exact site names plus plate/seat/leg, fractions or %")
+    parser.add_argument("--total-success", type=int, default=None,
+                        help="keep running batches until this many successful trials are collected")
+    parser.add_argument("--out", default="recordings/chair_fsm")
+    args = parser.parse_args()
+    if args.history < 1:
+        parser.error("--history must be at least 1")
+    try:
+        parse_site_portions(args.site_portions, chair_sites(CHAIR))
+    except ValueError as exc:
+        parser.error(str(exc))
+    root = Path(args.out) / f"seed{args.seed}"
+    if args.total_success is None:
+        run_batch(args, root)
+        return
+    if args.total_success < 1:
+        parser.error("--total-success must be at least 1")
+
+    root.mkdir(parents=True, exist_ok=True)
+    chunks = []
+    collected = attempted = batches = 0
+    with tqdm(total=args.total_success, desc="successful trials", unit="trial",
+              dynamic_ncols=True) as success_bar:
+        while collected < args.total_success:
+            batch_args = argparse.Namespace(**vars(args))
+            batch_args.seed = args.seed + batches
+            batch_args.save_trajectories = True
+            batch_out = root / "batches" / f"batch_{batches:03d}"
+            tqdm.write(f"=== batch {batches} seed {batch_args.seed} ===")
+            result = run_batch(
+                batch_args, batch_out, write_trajectory=False, desc=f"batch {batches}",
+            )
+            attempted += result["n"]
+            ids = result["success"].nonzero().flatten()
+            ids = ids[:args.total_success - collected]
+            if len(ids):
+                chunks.append(_select_archive(result["trajectory"], ids))
+                collected += len(ids)
+                success_bar.update(len(ids))
+            tqdm.write(f"batch {batches}: total success {collected}/{args.total_success}")
+            batches += 1
+
+    if chunks:
+        merged = _merge_archives(chunks, total_attempts=attempted, batches=batches)
+        torch.save(merged, root / "trajectories.pt")
+    else:
+        merged = {"total_attempts": attempted, "batches": batches}
+    write_results(root / "results.json", {
+        "task": SpotDragChair().name,
+        "seed": args.seed,
+        "checkpoint": Path(args.checkpoint or SpotDragChair().controller).name,
+        "history": args.history,
+        "num_envs": args.num_envs,
+        "target_success": args.total_success,
+        "total_success": collected,
+        "total_attempts": attempted,
+        "batches": batches,
+        "batch_dirs": [f"batches/batch_{index:03d}" for index in range(batches)],
+    })
+    print(f"collected {collected} successful trials from {attempted} attempts in {batches} batches")
+    print(f"trajectories: {root / 'trajectories.pt'}")
 
 
 if __name__ == "__main__":
