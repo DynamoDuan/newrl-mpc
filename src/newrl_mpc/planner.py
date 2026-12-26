@@ -19,8 +19,10 @@ Rewards are per-step tracking rewards; a draw's cost is the negative mean reward
 over the horizon, the last step weighted by `terminal_scale`.
 """
 
+import re
 from dataclasses import dataclass, replace
 
+import numpy as np
 import torch
 import warp as wp
 from tensordict import TensorDict
@@ -29,6 +31,24 @@ from newrl.core.configs import EnvironmentConfig
 from newrl.core.env import StatelessEnvironment
 
 from newrl_mpc.cameras import without_cameras
+
+
+def quadratic_spline_basis(positions: np.ndarray, horizon: float, num_nodes: int) -> np.ndarray:
+    """Robokit's quadratic not-a-knot spline: weights [len(positions), num_nodes] of nodes spaced evenly on [0, horizon]."""
+    x = np.linspace(0, horizon, num_nodes)
+    knots = np.r_[x[0] - (x[1] - x[0]) / 2, (x[1:] + x[:-1]) / 2, x[-1] + (x[-1] - x[-2]) / 2]
+    n, h, dt = len(knots), np.diff(knots), x - knots[:-1]
+    A = np.diag(np.r_[1.0, 2 * dt[1:] - dt[1:] ** 2 / h[1:] - dt[:-1] ** 2 / h[:-1] + h[:-1], 1.0])
+    A += np.diag(np.r_[-(1 + h[0] / h[1]), dt[1:] ** 2 / h[1:]], 1) + np.diag(np.r_[h[0] / h[1], np.zeros(n - 3)], 2)
+    A += np.diag(np.r_[h[:-1] - 2 * dt[:-1] + dt[:-1] ** 2 / h[:-1], -(1 + h[-1] / h[-2])], -1)
+    A += np.diag(np.r_[np.zeros(n - 3), h[-1] / h[-2]], -2)
+    i = np.clip(np.digitize(positions, knots) - 1, 0, n - 2)
+    t, hi, di = positions - knots[i], h[i], dt[i]
+    slopes = np.linalg.solve(A, np.r_[np.zeros((1, num_nodes)), 2 * np.diff(np.eye(num_nodes), axis=0),
+                                       np.zeros((1, num_nodes))])
+    b0, b1 = slopes[i], slopes[i + 1]
+    basis = np.eye(num_nodes)[i] - b0 * di[:, None] - (b1 - b0) * (di**2 / (2 * hi))[:, None] + b0 * t[:, None]
+    return basis + (b1 - b0) * (t**2 / (2 * hi))[:, None]
 
 
 @dataclass(frozen=True)
@@ -45,6 +65,11 @@ class SamplingMPCConfig:
     min_iterations: int = 1
     patience: int = 1
     ctrl_std: float = 0.05
+    ctrl_std_range: float | None = None
+    """If set, each joint's knot noise is this fraction of half its target range (robokit's DIAL-style schedule);
+    it replaces ctrl_std."""
+    interpolation: str = "linear"
+    """How knots shape a plan between them: "linear", or "quadratic" (robokit's spline)."""
     torque_std: float | None = None
     """If set, each joint's knot noise is at least torque_std / stiffness (rad), so soft joints explore more."""
     std_growth: float = 2.0
@@ -54,6 +79,8 @@ class SamplingMPCConfig:
     elite_ratio: float = 0.2
     best_draw_margin: float = 4.0
     terminal_scale: float = 1.0
+    compile_mdp: bool = True
+    """Fuse the task step of planner rollouts with torch.compile (NewRL's rollout_rewards)."""
     seed: int = 0
 
     def __post_init__(self) -> None:
@@ -61,6 +88,8 @@ class SamplingMPCConfig:
             raise ValueError("Need num_samples >= 3 and positive horizon/node steps")
         if not 1 <= self.ctrl_steps <= self.horizon_steps:
             raise ValueError("ctrl_steps must lie in [1, horizon_steps]")
+        if self.interpolation not in ("linear", "quadratic"):
+            raise ValueError("interpolation must be 'linear' or 'quadratic'")
 
 
 class SamplingMPC:
@@ -79,6 +108,7 @@ class SamplingMPC:
         feedforward: dict[str, torch.Tensor] | None = None,
         planner_config: EnvironmentConfig | None = None,
         record_entities: tuple[str, ...] = (),
+        target_limits: dict[str, tuple[float, float]] | None = None,
     ) -> None:
         """`feedforward` maps joint names to holding torques per reference frame [frames] (N m).
         The reference targets the plans offset are shifted by torque / stiffness, so the
@@ -101,14 +131,8 @@ class SamplingMPC:
             fields = tuple(dict.fromkeys((*config.output_physical_fields, *recorded)))
             return replace(config, num_envs=batch_size, output_physical_fields=fields)
 
-        # The scorer's rollouts start from executor outputs, which must carry the recorded fields.
+        # The recording rollout starts from executor outputs, which must carry the recorded fields.
         self.executor = StatelessEnvironment(with_recorded(env_config))
-        # Rollouts require the initial output to match the environment's own output fields.
-        planner_fields = set(planner_config.output_physical_fields)
-        extra = [f for f in self.executor.config.output_physical_fields if f not in planner_fields]
-        self.planner_drop = (
-            [("physical_state",)] if not planner_fields else [("physical_state", *field) for field in extra]
-        ) if extra else []
         # Exploding draws are an expected sampling outcome; they get infinite cost below.
         self.planner = StatelessEnvironment(
             replace(without_cameras(planner_config), num_envs=batch_size * self.num_draws),
@@ -136,6 +160,13 @@ class SamplingMPC:
         model = env.model
         self.lower = wp.to_torch(model.joint_limit_lower)[dofs]
         self.upper = wp.to_torch(model.joint_limit_upper)[dofs]
+        if target_limits:
+            # The first pattern matching a joint's name gives its target range, tighter than its limits.
+            for column, joint in enumerate(c.joint for c in channels):
+                match = next((limits for pattern, limits in target_limits.items() if re.fullmatch(pattern, joint)), None)
+                if match is not None:
+                    self.lower[column] = max(float(self.lower[column]), match[0])
+                    self.upper[column] = min(float(self.upper[column]), match[1])
         self.stiffness = wp.to_torch(model.joint_target_ke)[dofs]
         self.nu = len(channels)
         frames = env.mdp.num_reference_frames
@@ -154,6 +185,10 @@ class SamplingMPC:
         basis = torch.zeros(len(steps), num_nodes, dtype=torch.float64)
         basis[torch.arange(len(steps)), node] += 1 - phase
         basis[torch.arange(len(steps)), (node + 1).clamp(max=num_nodes - 1)] += phase
+        if config.interpolation == "quadratic":
+            basis = torch.as_tensor(
+                quadratic_spline_basis(steps.numpy(), (num_nodes - 1) * config.node_steps, num_nodes)
+            )
         self.basis = basis.float().to(self.device)
         shifted = steps[config.ctrl_steps :: config.node_steps]
         tail = torch.clamp(1 - (shifted - config.horizon_steps) / config.ctrl_steps, 0, 1)
@@ -164,6 +199,8 @@ class SamplingMPC:
             torch.arange(num_nodes - 1) / max(config.horizon_steps // config.node_steps - 1, 1), max=1.0
         )
         joint_std = torch.full((self.nu,), config.ctrl_std, device=self.device)
+        if config.ctrl_std_range is not None:
+            joint_std = config.ctrl_std_range * (self.upper - self.lower) / 2
         if config.torque_std is not None:
             joint_std = torch.maximum(joint_std, config.torque_std / self.stiffness)
         growth = torch.cat([torch.zeros(1), config.std_growth**ramp]).to(self.device)
@@ -184,11 +221,10 @@ class SamplingMPC:
         targets = torch.minimum(torch.maximum(reference + offsets, self.lower), self.upper)
         return targets - self.nominal
 
-    def _costs(self, env: StatelessEnvironment, sim: TensorDict, mdp: TensorDict, output: TensorDict,
-               actions: torch.Tensor) -> torch.Tensor:
-        _, _, rows = env.rollout_action_sequence(sim, mdp, actions, initial_output=output, snapshot_final=False)
-        reward = sum(value.sum(-1) for value in rows["next", "reward"].values())  # [worlds, steps]
-        reward = torch.where(rows["valid"].squeeze(-1), reward, 0.0)
+    def _costs(self, env: StatelessEnvironment, sim: TensorDict, mdp: TensorDict, actions: torch.Tensor) -> torch.Tensor:
+        scored = env.rollout_rewards(sim, mdp, actions, compile_mdp=self.config.compile_mdp)
+        reward = sum(value.sum(-1) for value in scored["reward"].values())  # [worlds, steps]
+        reward = torch.where(scored["valid"].squeeze(-1), reward, 0.0)
         weights = torch.ones(reward.shape[1], device=self.device)
         weights[-1] = self.config.terminal_scale
         cost = -(reward * weights).sum(-1) / reward.shape[1]
@@ -199,7 +235,7 @@ class SamplingMPC:
         config, B, D = self.config, self.batch_size, self.num_draws
         horizon = config.horizon_steps
         reference = self.reference_targets(mdp["motion_t"], horizon)
-        tiled = sim[self.tile], mdp[self.tile], output.exclude(*self.planner_drop)[self.tile]
+        tiled = sim[self.tile], mdp[self.tile]
         tiled_reference = reference[self.tile]
         std = self.node_std.expand(B, -1, -1).clone()
         center = self.nodes.clone()
@@ -240,7 +276,7 @@ class SamplingMPC:
                 break
 
         # Score the moved plans on the planner model; fall back to the best draw if much worse.
-        moved = self._costs(self.scorer, sim, mdp, output, self.actions(center, reference, horizon))
+        moved = self._costs(self.scorer, sim, mdp, self.actions(center, reference, horizon))
         keep_best = moved > history[-1][1] + config.best_draw_margin * temperature
         execution = torch.where(keep_best[:, None, None], best_nodes, center)
         actions = self.actions(execution, reference[:, : config.ctrl_steps], config.ctrl_steps)

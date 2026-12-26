@@ -1,6 +1,6 @@
 # newrl-mpc
 
-Sampling-based MPC on [NewRL](../newrl)'s stateless environment, porting two of
+Sampling-based MPC on [NewRL](../../newrl)'s stateless environment, porting two of
 robokit's `examples/sim_mpc` tasks for a Unitree G1:
 
 - `04_g1_carry.py`: track a retargeted OMOMO clip (`sub3_largebox_003`) to pick up,
@@ -15,11 +15,11 @@ uv venv --python 3.13
 uv pip install -e .
 ```
 
-`pyproject.toml` installs NewRL from `../newrl` (main at or after commit
+`pyproject.toml` installs NewRL from `../../newrl` (main at or after commit
 `8bbdb76`, which has the Steel friction patches and solver capacity errors) and
-newton from `../newton`; adjust these paths for your checkouts.
+newton from `../../newton`; adjust these paths for your checkouts.
 
-The carry and climb scripts read references from `data/`, which is not in version control.
+The scripts read the references from `data/`, which is not in version control.
 Export them as below or copy `data/` from a machine that has them.
 
 ## Reference
@@ -34,9 +34,33 @@ uv run --with socksio scripts/export_robokit_climb.py   # writes data/g1_climb_r
 
 (`socksio` is only needed behind a SOCKS proxy.)
 
+## Viewing executable prior trajectories
+
+The generated jump priors live in the workspace directory
+[../../jump-priors](../../jump-priors). The `.pt` files are NewRL replay
+archives with one exact simulator and MDP checkpoint per decision step. The
+adjacent `.json` files describe the archive.
+
+Use `scripts/view_prior.py` to inspect a saved sequence in the browser timeline
+or render it to an MP4.
+
+```sh
+PYTHONPATH=../../newrl/src:src \
+  ../../newrl-projects/newrl-algos/.venv/bin/python scripts/view_prior.py \
+  ../../jump-priors/Q2Q_jump.pt --task AS2LocoFlat --world 0 --viewer browser
+
+PYTHONPATH=../../newrl/src:src \
+  ../../newrl-projects/newrl-algos/.venv/bin/python scripts/view_prior.py \
+  ../../jump-priors/stand_jump.pt --task G1LocoFlat --world 3 \
+  --viewer mp4 --output /tmp/g1_jump.mp4
+```
+
+The viewer restores each checkpoint directly, so playback shows the recorded
+trajectory without reset randomization or action re-execution.
+
 ## Stationary maneuver priors
 
-The pipeline uses four action seeds in `assets/maneuver_seeds/`. They were
+The pipeline uses five action seeds in `assets/maneuver_seeds/`. They were
 produced from AnyMotion commit `5c5a24ddf89998cc13be3d249146c6f9efbb98b3`
 and refined by shooting in NewRL. AS2 forward jump adapts the in-place AS2
 solution to its forward target. The seeds are already executable controls,
@@ -60,8 +84,8 @@ on a free GPU, for example
 
 ```sh
 cd /path/to/newrl-projects/newrl-mpc
-source .venv/bin/activate
-CUDA_VISIBLE_DEVICES=0 scripts/maneuver/generate.sh outputs/maneuver_priors --worlds 512 --rounds 100
+source ../../newrl/.venv/bin/activate
+CUDA_VISIBLE_DEVICES=1 scripts/maneuver/generate.sh outputs/maneuver_priors --worlds 512 --rounds 100
 ```
 
 The output directory is ignored by Git. Use `python scripts/maneuver/collect.py
@@ -76,16 +100,16 @@ Train SAC RLPD with the archive matching the selected task
 
 ```sh
 cd /path/to/newrl-projects/newrl-mpc
-source .venv/bin/activate
+source ../../newrl/.venv/bin/activate
 task=G1JumpTurnSparse
 prior_dir="$PWD/outputs/maneuver_priors"
-newrl train task="$task" algo=sac \
+CUDA_VISIBLE_DEVICES=1 newrl train task="$task" algo=sac \
   algo.prior_data="$prior_dir/$task.pt" \
   algo.prior_data_ratio=0.4 algo.prior_reset_probability=0.5 \
   task.num_envs=2048 iterations=2000 logger.enabled=true logger.mode=online
 ```
 
-Choose `AS2Maneuver`, `AS2ForwardJump`, `G1Maneuver` or `G1JumpTurn`, and
+Choose `AS2Maneuver`, `AS2ForwardJump`, `AS2Backflip`, `G1Maneuver`, `G1JumpTurn`, `G1FrontFlip` or `G1RightFlip`, and
 optionally append `Sparse` or `Shaped`. The shaped preset assumes SAC's
 `gamma=0.99`. To compare replay without prior-state resets, set
 `algo.prior_reset_probability=0`. To train online SAC, omit `algo.prior_data`
@@ -226,6 +250,22 @@ later (0: now); cyan points trace that plan's pelvis over its horizon and green
 points the reference pelvis over the same window. Scrub the timeline to step
 through plans. The viewer uses NewRL's browser front end: build it once per
 checkout with `npm --prefix viewer ci && npm --prefix viewer run build`.
+
+## Go2 jumping
+
+Robokit's `12_go2_jump.py`: a Unitree Go2 makes four 40 cm jumps, landing each
+foot inside a 10 cm circle.
+
+```sh
+.venv/bin/python scripts/make_go2_schedule.py        # once: data/go2_jump_schedule.npz
+.venv/bin/python scripts/jump.py --seed 0            # 8 s closed loop; prints robokit's landing check
+```
+
+Its robot is the project's `newrl_mpc:go2` recipe; the Menagerie model is fetched
+from the pinned commit and given robokit's jump-scene edits (see `src/newrl_mpc/go2.py`).
+It passes on seeds 0-5. The scene tuning is what makes the jumps work: `PLAN.md`
+lists each setting and the ablations. `--record-plans` works, but
+`scripts/view.py` does not yet support this task.
 
 ## Layout
 

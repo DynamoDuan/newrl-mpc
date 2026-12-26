@@ -21,7 +21,11 @@ from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
 from newrl.solver_adapters import MujocoSimConfig
 from newrl.utils.config import runtime_field
 from newrl.core.terrain import TerrainConfig
+from newrl.collision import MujocoCollisionConfig
+from newrl.terrains import PlaneTerrainConfig
 from newrl.utils.math import quat_conjugate, quat_mul, quat_rotate
+
+from .go2 import assetx_go2
 
 if TYPE_CHECKING:
     from newrl.core.scene import Scene
@@ -29,6 +33,7 @@ if TYPE_CHECKING:
 DATA = Path(__file__).resolve().parents[2] / "data"
 REFERENCE = DATA / "g1_carry_reference.npz"
 CLIMB_REFERENCE = DATA / "g1_climb_reference.npz"
+JUMP_SCHEDULE = DATA / "go2_jump_schedule.npz"
 
 
 def g1_robokit_gains() -> RobotConfig:
@@ -117,6 +122,8 @@ class StateTracking:
     joint: float = 1.0
     box_position: float = 3.0
     box_rotation: float = 1.0
+    squared: bool = False
+    """Sum squared weighted errors (robokit's SensorTask) instead of their norm (its StateTask)."""
     _root_index: int = runtime_field(-1)
 
     @property
@@ -144,7 +151,10 @@ class StateTracking:
             box, target_box = physical_state[self.box, "body_pose_w"][:, 0], mdp_state["target_box_pose"]
             errors.append(self.box_position * (box[:, :3] - target_box[:, :3]))
             errors.append(self.box_rotation * rotation_error(box[:, 3:], target_box[:, 3:]))
-        return -torch.cat(errors, dim=-1).norm(dim=-1, keepdim=True)
+        errors = torch.cat(errors, dim=-1)
+        if self.squared:
+            return -errors.square().sum(dim=-1, keepdim=True)
+        return -errors.norm(dim=-1, keepdim=True)
 
 
 @dataclass(frozen=True)
@@ -187,6 +197,67 @@ class SiteTracking:
         return -self.weight * error.square().sum(dim=(-1, -2)).unsqueeze(-1)
 
 
+def foot_sites(poses: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+    """World positions [..., S, 3] of points at `offsets` [S, 3] in body poses [..., S, 7]."""
+    return poses[..., :3] + quat_rotate(poses[..., 3:], offsets.expand(*poses.shape[:-1], -1))
+
+
+@dataclass(frozen=True)
+class FootLanding:
+    """Robokit's Go2 jump cost: pull the feet onto the stage's circles and credit landings.
+
+    Per foot (the sphere centre at `offsets[i]` in `bodies[i]`): `pull` times its squared
+    xy error to its circle centre, which is `mdp_state.target_circles`. Each foot that
+    is down (within the sphere radius of the floor) inside its circle earns `landing`;
+    each one down outside every allowed circle loses it. The previous stage's circle
+    is allowed while `target_has_previous` is set. Feet are ordered as the targets.
+    """
+
+    bodies: tuple[str, ...]
+    offsets: tuple[tuple[float, float, float], ...]
+    robot: str = "robot"
+    pull: float = 10.0
+    landing: float = 0.1
+    circle_radius: float = 0.1
+    foot_radius: float = 0.033
+    _body_indices: torch.Tensor | None = runtime_field(None)
+    _offsets: torch.Tensor | None = runtime_field(None)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.robot, "body_pose_w")})
+
+    @property
+    def range(self) -> tuple[float, float]:
+        return -inf, inf
+
+    def _initialize(self, scene: "Scene") -> Self:
+        entity = scene.entities[self.robot]
+        indices, _ = entity.find_bodies(self.bodies, preserve_order=True)
+        device = entity.joint_q_indices.device
+        return replace(
+            self,
+            _body_indices=torch.tensor(indices, device=device),
+            _offsets=torch.tensor(self.offsets, dtype=torch.float32, device=device),
+        )
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        poses = physical_state[self.robot, "body_pose_w"][:, self._body_indices]
+        sites = foot_sites(poses, self._offsets)  # [B, F, 3]
+        centres = mdp_state["target_circles"]  # [B, F, 2]
+        previous = mdp_state["target_previous_circles"]
+        has_previous = mdp_state["target_has_previous"] > 0.5  # [B, 1]
+        pull = -self.pull * (sites[..., :2] - centres).square().sum(dim=(-1, -2))
+        down = sites[..., 2] <= self.foot_radius + 0.001  # [B, F]
+        radius2 = self.circle_radius**2
+        now = (sites[..., :2] - centres).square().sum(-1) <= radius2
+        before = ((sites[..., :2] - previous).square().sum(-1) <= radius2) & has_previous
+        landing = self.landing * (
+            (down & now).sum(-1) - ((down & ~now).sum(-1) - (down & before).sum(-1))
+        )
+        return (pull + landing).unsqueeze(-1)
+
+
 @dataclass
 class ReferenceTrackingMDP(MDP):
     """Follow a robot (+ optional box) reference frame by frame from `start_frame`.
@@ -200,6 +271,8 @@ class ReferenceTrackingMDP(MDP):
     robot: str = "robot"
     box: str | None = "box"
     start_frame: int = 0
+    extra_fields: tuple[str, ...] = ()
+    """Further per-frame arrays of the reference, exposed as `target_<name>` in the MDP state."""
     _reference: dict[str, torch.Tensor] = field(default_factory=dict, init=False, repr=False)
 
     @override
@@ -221,6 +294,8 @@ class ReferenceTrackingMDP(MDP):
             bound._reference["box_pose"] = torch.as_tensor(data["box_pose"], device=device)
         if "site_pos" in data:
             bound._reference["site_pos"] = torch.as_tensor(data["site_pos"], device=device)
+        for name in self.extra_fields:
+            bound._reference[name] = torch.as_tensor(data[name], device=device)
         return bound
 
     @property
@@ -346,6 +421,55 @@ def G1Climb(reference_path: str = str(CLIMB_REFERENCE), **overrides: Any) -> Env
         solver=MujocoSimConfig(nconmax=120, njmax=500),
         robots={"robot": assetx_g1},
         terrain=terrain,
+        mdp=mdp,
+    )
+    options.update(overrides)
+    return EnvironmentConfig(**options)
+
+
+def Go2Jump(reference_path: str = str(JUMP_SCHEDULE), *, torso_squared: bool = False, **overrides: Any) -> EnvironmentConfig:
+    """Go2 making four 40 cm jumps, landing each foot inside a 10 cm circle (robokit `12_go2_jump`).
+
+    Torso and foot targets come from the schedule, one row per 20 ms step. The
+    cost is robokit's: the torso position and upright, heading-0 orientation
+    (`StateTracking`, no joint term), and the feet pulled onto the stage's circles
+    with landing credit (`FootLanding`). Actions are joint-position targets (kp 30).
+    The physics matches robokit's scene: one 20 ms Euler step, a pyramidal cone,
+    2/5 solver iterations at impratio 1, MuJoCo's own collision detection, and a
+    floor with damping ratio 1 (MuJoCo's default solref).
+    """
+    data = load_reference(reference_path)
+    feet = FootLanding(
+        bodies=tuple(str(body) for body in data["site_bodies"]),
+        offsets=tuple(tuple(float(x) for x in offset) for offset in data["site_offsets"]),
+    )
+    mdp = ReferenceTrackingMDP(
+        reference_path=reference_path,
+        box=None,
+        extra_fields=("circles", "previous_circles", "has_previous"),
+        actions={"position": JointPosition(scale=1.0)},
+        observations={"proprio": ObservationGroup({"joint_pos": JointPositionObservation("robot")})},
+        rewards={"tracking": RewardGroup({
+            "torso": StateTracking(root_body="base", box=None, joint=0.0, root_position=1.0, root_rotation=1.0,
+                                   squared=torso_squared),
+            "feet": feet,
+        })},
+    )
+    options: dict[str, Any] = dict(
+        name="Go2Jump",
+        num_envs=1,
+        sim_dt=0.02,
+        substeps=1,
+        solver=MujocoSimConfig(
+            nconmax=120, njmax=500, iterations=2, ls_iterations=5, impratio=1.0,
+            cone="pyramidal", integrator="euler",
+        ),
+        collision=MujocoCollisionConfig(),
+        # Newton turns a shape's (ke, kd) into MuJoCo's solref (2 / kd, kd / (2 sqrt(ke))): this floor gives
+        # MuJoCo's default (0.02, 1), robokit's floor.
+        terrain=PlaneTerrainConfig(contact_stiffness=2500.0, contact_damping=100.0),
+        robots={"robot": assetx_go2},
+        output_physical_fields=(("robot", "body_pose_w"),),
         mdp=mdp,
     )
     options.update(overrides)

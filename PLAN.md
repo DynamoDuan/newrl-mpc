@@ -196,6 +196,72 @@ patches). Validation, mjlab G1, executor 2 substeps (logs `outputs/logs/v*.log`)
 The carry tolerates fewer iterations but not a coarser planner time step; the
 climb tolerates both.
 
+### Go2 jump (robokit `12_go2_jump`), 1 substep of 20 ms, 1229 samples
+
+Port: `newrl_mpc:go2` recipe and robot built from Menagerie's MJX Go2 (`go2_mjx.xml`,
+commit 79a68d4) with robokit's scene edits (`RobokitJumpScene`); schedule from
+`scripts/make_go2_schedule.py`; task `Go2Jump` = `StateTracking` (torso position and
+upright/heading) + `FootLanding` (robokit's xy pull, weight 10, landing credit 0.1 from
+foot-sphere height); planner ranges per joint from robokit's ctrl ranges, knot noise
+0.9^4 of half range, std growth 0.9^-4, decay 0.5, elite 2%, 10 iterations every step.
+`scripts/jump.py` applies robokit's landing check to the executed feet.
+
+**The know-how is the scene, not the planner.** Robokit tunes Menagerie's MJX Go2 for
+jumping with weak (kp 30) servos at a 20 ms step. With that scene matched, the
+unchanged planner passes 6/6 seeds; the earlier port (go2.xml with Menagerie's
+contacts and damping) passed 1/6.
+
+| setting | robokit's scene | earlier port |
+|---|---|---|
+| joint damping (passive + servo) | 0.65, explicit (Euler, no Euler damping) | 2.65 (Menagerie's 2.0 + 0.65) |
+| joint friction loss | 0 | 0.2 |
+| feet | 33 mm, condim 3, priority 0 (friction max(0.8, floor 1.0)), solimp width 0.031 | condim 6, priority 1, friction 0.8, width 0.022 |
+| legs on the floor | feet + fitted thigh/calf capsules only | original leg shapes |
+| integrator / cone | Euler / pyramidal, 2/5 iterations, impratio 1 | implicitfast / elliptic |
+| collision | MuJoCo's detector | Newton's pipeline |
+| floor solref | (0.02, 1) | (0.02, 1.58) |
+
+In NewRL: the damping lives in the servo (`ActuatorGroup(damping=0.65,
+viscous_damping=0)`), whose velocity term Euler integrates explicitly, since NewRL
+cannot disable Euler damping; the floor uses `PlaneTerrainConfig(contact_stiffness=2500,
+contact_damping=100)` because Newton maps (ke, kd) to solref (2/kd, kd/(2 sqrt(ke))).
+Check: identical joint targets in robokit's CPU MuJoCo scene and NewRL agree to 0.0 cm
+in base position over the first 0.5 s (a full hop and landing), 1.2 cm at 1 s.
+
+Results, seeds 0-5 (logs `outputs/logs/p_phys_*`, `ab_*`):
+
+| run | pass | landing scores |
+|---|---|---|
+| robokit itself | pass | 1.00 |
+| **matched scene** | **6/6** | all 1.00, tilt 7-10 deg |
+| matched, but Menagerie's joint damping 2.0 back | 3/6 | 1.00, .75, .94, 1.00, .94, 1.00 |
+| matched, but implicitfast + elliptic | 5/6 | one .94 |
+| matched, but joint friction loss 0.2 | 6/6 | |
+| matched, but NewRL's default floor | 6/6 | |
+| earlier port (all differences) | 1/6 | mean .86 |
+| earlier port + quadratic spline | 0/6 | (22 mm feet; optimistic check) |
+
+Not ablated alone: the foot contact model and the leg collision shapes, which with
+damping and integrator account for the rest of 1/6 -> 6/6.
+
+Time: NewRL 0.24-0.31 s/plan, 97-125 s per 8 s run (400 plans, 10 iterations); robokit
+89 ms/plan, 36 s (measured with a probe: one fine stage, no coarse-to-fine, 1228 draws,
+12 iterations after the first plan). Per 1228-world step NewRL spends 0.29 ms GPU in
+physics but 0.51 ms GPU / 0.73 ms CPU in the MDP step (many small launches); robokit's
+whole step is about 0.37 ms. Cheap-physics tasks are where a graph-captured MDP step or
+lean rollout path in NewRL would pay off (about 3x here).
+
+Lean rollout (NewRL branch `lean-rollout`, 2026-12-03): `StatelessEnvironment.rollout_rewards`
+returns only reward groups and `valid` (no observations, output snapshots or
+transition rows) and can fuse the MDP step with torch.compile (`compile_mdp`).
+Go2 step at 1228 worlds: 1.01 ms (rollout_action_sequence) -> 0.78 ms (lean) ->
+0.32 ms (lean + fused; 110 kernels per MDP step, 89 in rewards, before fusion).
+`SamplingMPC` uses it (`compile_mdp=True` by default). Jump: 0.09 s/plan, 35 s
+per run, 2/2 seeds pass (robokit 89 ms/plan, 36 s). Climb unchanged (0.72 s/plan,
+physics-bound). Carry 3 of 4 runs pass; the failure (11.3 cm) passed on rerun:
+run-to-run variation at its thin margin. Until the branch merges, run with
+`PYTHONPATH=../newrl/.claude/worktrees/lean-rollout/src`.
+
 ## Open decisions (defaults in brackets)
 - Physics step: [sim_dt 0.005 x 4 substeps] vs robokit's single 0.02 step.
 - Planner fidelity: [robokit's variant minus coarse-to-fine stages, replicas,
