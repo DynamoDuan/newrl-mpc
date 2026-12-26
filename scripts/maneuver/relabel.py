@@ -36,8 +36,12 @@ def relabel(source, suffix):
     mdp = MANEUVER_TASKS[name]().mdp
     data = replay.storage
     n = data.size(1)
-    assert replay.filled == mdp.goal.horizon == len(replay.checkpoint_rows)
-    assert data['next', 'terminated'][-1].all() and not data['next', 'done'][:-1].any()
+    assert replay.filled == len(replay.checkpoint_rows) <= mdp.goal.horizon
+    complete = replay.filled == mdp.goal.horizon
+    assert not data['next', 'done'][:-1].any()
+    assert (data['next', 'terminated'][-1] == complete).all()
+    # Only maneuver components change. Keep recorded penalties for archive inspection.
+    mdp.rewards.pop('regularization')
     # Synthetic physical state has just the root body, at index -1.
     reader = ManeuverObservation(mdp.goal, track_rise=mdp.track_rise)
     commands = []
@@ -69,7 +73,7 @@ def relabel(source, suffix):
     commands = torch.stack(commands)
     data['observation', 'command'] = commands[:-1]
     data['next', 'observation', 'command'] = commands[1:]
-    data['next', 'reward'] = torch.stack(rewards)
+    data['next', 'reward'].update(torch.stack(rewards))
     output = source.with_name(name + '.pt')
     replay.save(output)
     check = ReplayBuffer.from_rollout(output)
@@ -78,7 +82,9 @@ def relabel(source, suffix):
     check.compute_return(.99, lambda reward: torch.cat([reward[k] for k in groups], -1))
     for key in groups[1:]:
         r = check.storage['next', 'reward', key]
-        if suffix == 'Sparse':
+        if not complete:
+            assert torch.isfinite(r).all()
+        elif suffix == 'Sparse':
             assert not r[:-1].any() and (r[-1] == mdp.rewards[key].range[1]).all()
         else:
             assert r[:-1].any()

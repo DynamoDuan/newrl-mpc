@@ -246,18 +246,57 @@ Fresh JumpTurn resets sample 90–180 degrees. Shooting pins the command to
 180 degrees for the bundled seed. Prior resets keep that command and restore
 the first qualified touchdown angle when a landing has already occurred.
 
-For a previous fixed-angle archive, rebuild the three checkpointed variants
-from the base file in a separate directory. This preserves the original
-simulator states and actions and requires no shooting.
+The JumpTurn training presets read `jump-priors/native-recovery/complete/G1JumpTurn.pt`
+under the workspace root. From newrl-mpc with NewRL activated, collect fresh
+demonstrations from the bundled action sequences. The collector uses the AnyMotion-derived controls
+through step 65. It optimizes leg commands separately for each initial state
+using a 30-step planning horizon and 16 candidates. It then executes each
+frozen sequence from its original reset and keeps up to 32 successes.
+Every retained trajectory must reach step 193 with at least 100 consecutive
+stable steps. The .pt file contains all sequences. The .npz file exports
+only the first successful sequence. Short seeds always use this recovery
+search. The rounds setting controls whole-trajectory shooting for full seeds.
 
-```sh
-python scripts/maneuver/relabel.py \
-  --upgrade-turn-from outputs/maneuver_priors/G1JumpTurn.pt \
-  --dir outputs/turn-her
-python scripts/maneuver/verify.py G1JumpTurnSparse --dir outputs/turn-her
+```bash
+out="$(realpath ../..)/jump-priors/native-recovery/complete"
+for task in G1JumpTurn G1JumpTurn90 G1JumpTurn270; do
+  python scripts/maneuver/collect.py "$task" --rounds 0 --out "$out" || exit 1
+done
+python scripts/maneuver/relabel.py --dir "$out" --tasks G1JumpTurn G1JumpTurn90 G1JumpTurn270
 ```
 
-Use the rebuilt directory as `prior_dir` for the training command above.
+SAC, Qflex, LQL and HQL recompute rewards once on load from the recorded
+action, decision-time MDP checkpoint and successor physical fields. These
+include body poses, loaded feet, joint velocities and last-substep torques.
+Weights and terms that use these inputs can change without new collection.
+Older archives without torques need fresh collection for the energy term.
+Reward relabeling preserves observations, goals and episode boundaries.
+Changes to those may require separate conversion or fresh collection.
+
 For any JumpTurn variant, add `algo.her_ratio=0.5` to attempt touchdown
 relabeling on half the online samples. SAC leaves demonstrations unchanged.
 See NewRL's `docs/maneuver.md` for eligibility and diagnostics.
+
+### G1 full-range jump turns
+
+G1JumpTurnFullSparse uses 193 control steps at 50 Hz. The pooled archive uses the same
+number of successful demonstrations from each angle, limited by the smallest shard.
+The task requires 100 consecutive stable steps at the end. Flight, height,
+rotation and position pay once at first qualifying touchdown. Recovery and
+overall success pay at the horizon. Both hindsight replay and rotation
+scoring use the accumulated angle at touchdown.
+
+Regenerate from this project directory with NewRL activated. Keep these
+archives separate from the earlier 93-step task. The command observation
+now includes touchdown rotation.
+
+```bash
+out="$(realpath ../..)/jump-priors/native-recovery/complete"
+for angle in 90 180 270; do
+  seed=G1JumpTurn$angle
+  if [ "$angle" = 180 ]; then seed=G1JumpTurn; fi
+  python scripts/maneuver/collect.py "$seed" --full-turn "$angle" --rounds 0 --out "$out/$angle" || exit 1
+  python scripts/maneuver/verify.py G1JumpTurnFullSparse --dir "$out/$angle" || exit 1
+done
+python scripts/maneuver/pool_turns.py "$out"
+```
