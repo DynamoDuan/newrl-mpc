@@ -64,7 +64,7 @@ from newrl.core.mdp import RewardGroup
 from newrl.mdp.rewards import UndesiredContact
 from newrl.sensors import ContactSensorConfig
 from newrl.tasks.manipulation.upright import (
-    UprightMDP,
+    RandomizedUprightMDP,
     axis_height,
     upright_error,
 )
@@ -76,7 +76,7 @@ from newrl.tasks.spot import (
 )
 from newrl.tasks.upright import SpotArmConeUpright, SpotArmTireUpright
 from newrl.utils.config import runtime_field
-from newrl.utils.math import quat_from_yaw, quat_mul, quat_rotate
+from newrl.utils.math import quat_rotate
 from newrl.visualizations.configs import Mp4ViewerConfig, viewer_world_offsets
 from tensordict import TensorDict
 
@@ -85,87 +85,13 @@ from newrl_mpc.command_planner import CommandMPC, CommandMPCConfig, format_timin
 from newrl_mpc.overlay import write_path_svg
 from newrl_mpc.report import frame_strip, write_results
 from newrl_mpc.spot import spot_channels
-from newrl_mpc.upright_fsm import Approach, TireApproach
+from newrl_mpc.upright_fsm import Approach, ConeApproach, TireApproach
 from newrl_mpc.upright_success import ReleaseHold
 
 TASKS = {"cone": SpotArmConeUpright, "tire": SpotArmTireUpright}
 SPECS = {"cone": SpotUprightCone(), "tire": SpotUprightTire()}
 SOLVED = 0.1
 """SUMO's success tolerance on the upright error."""
-
-
-@dataclass
-class RandomizedUprightMDP(UprightMDP):
-    """UprightMDP with small perturbations around the nominal reset pose.
-
-    The base task already samples the object from the robot's reset pose and
-    adds robot reset noise from ``seed``. These extra amplitudes perturb
-    around that specific reset, as in the original upright FSM collector, so
-    a seed anchors a reset neighborhood instead of a single deterministic
-    layout.
-    """
-
-    robot_xy_noise: float = 0.05
-    robot_yaw_noise: float = 0.10
-    object_xy_noise: float = 0.08
-    object_yaw_noise: float = 0.10
-    object_tilt_noise: float = 0.05
-    perturb_seed: int = 0
-
-    def prepare_reset(self, mdp_state, ids):
-        state, poses = super().prepare_reset(mdp_state, ids)
-        pose = poses[self.entity]
-        samples, rng = self._uniform(
-            state["reset_rng"][ids],
-            8,
-            pose["root_pose"].dtype,
-        )
-        state["reset_rng"][ids] = rng
-        if self.perturb_seed:
-            shift = (self.perturb_seed * 0.6180339887498949) % 1.0
-            samples = torch.frac(samples + shift)
-        centered = 2.0 * samples - 1.0
-
-        root = pose["root_pose"].clone()
-        root[:, 0] += centered[:, 0] * self.robot_xy_noise
-        root[:, 1] += centered[:, 1] * self.robot_xy_noise
-        root[:, 3:7] = quat_mul(
-            quat_from_yaw(centered[:, 2] * self.robot_yaw_noise),
-            root[:, 3:7],
-        )
-        poses[self.entity] = pose.clone(False).set("root_pose", root)
-
-        if self.object_entity in poses:
-            object_pose = poses[self.object_entity]
-            obj = object_pose["root_pose"].clone()
-            obj[:, 0] += centered[:, 3] * self.object_xy_noise
-            obj[:, 1] += centered[:, 4] * self.object_xy_noise
-            yaw = centered[:, 5] * self.object_yaw_noise
-            tilt = centered[:, 6] * self.object_tilt_noise
-            axis_angle = math.pi * samples[:, 7]
-            axis = torch.stack(
-                (
-                    axis_angle.cos(),
-                    axis_angle.sin(),
-                    torch.zeros_like(axis_angle),
-                ),
-                -1,
-            )
-            q_tilt = torch.cat(
-                (
-                    axis * (tilt / 2).sin()[:, None],
-                    (tilt / 2).cos()[:, None],
-                ),
-                -1,
-            )
-            obj[:, 3:7] = quat_mul(
-                q_tilt,
-                quat_mul(quat_from_yaw(yaw), obj[:, 3:7]),
-            )
-            obj[:, 3:7] = obj[:, 3:7] / obj[:, 3:7].norm(dim=-1, keepdim=True)
-            obj[:, 2] = state["spawn_height"][ids, 0] + self._clearance(obj[:, 3:7])
-            poses[self.object_entity] = object_pose.clone(False).set("root_pose", obj)
-        return state, poses
 
 
 @dataclass(frozen=True)
@@ -642,6 +568,20 @@ class UprightRunner:
                     transfer_speed=args.transfer_speed,
                     settle_time=args.settle_time,
                     approach_timeout=args.approach_timeout,
+                )
+            elif args.task == "cone" and args.cone_approach == "planned":
+                fsm = ConeApproach(
+                    self.executor,
+                    args.task,
+                    approach_seed,
+                    self.grip_point,
+                    standoff=args.standoff,
+                    walk_speed=args.walk_speed,
+                    pregrasp_height=args.pregrasp_height,
+                    transfer_speed=args.transfer_speed,
+                    approach_timeout=args.approach_timeout,
+                    hover_tolerance=args.cone_hover_tolerance,
+                    waypoint_clearance=args.cone_waypoint_clearance,
                 )
             else:
                 fsm = Approach(
@@ -1503,6 +1443,24 @@ def parse_args() -> argparse.Namespace:
         help="height above the grasp point for the cone pre-grasp, m",
     )
     parser.add_argument(
+        "--cone-approach",
+        choices=("planned", "legacy"),
+        default="planned",
+        help="cone approach FSM: planned minimum-jerk base+EEF path (default) or legacy generic Approach",
+    )
+    parser.add_argument(
+        "--cone-hover-tolerance",
+        type=float,
+        default=0.10,
+        help="EEF distance to the cone pre-grasp hover that hands off to MPC, m",
+    )
+    parser.add_argument(
+        "--cone-waypoint-clearance",
+        type=float,
+        default=0.10,
+        help="extra EEF clearance above the cone pre-grasp hover for the planned approach waypoint, m",
+    )
+    parser.add_argument(
         "--transfer-speed",
         type=float,
         default=0.4,
@@ -1609,6 +1567,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--ctrl-steps must be between 1 and --horizon-steps")
     if args.standoff <= 0 or args.walk_speed <= 0 or args.pregrasp_height <= 0:
         parser.error("--standoff, --walk-speed and --pregrasp-height must be positive")
+    if args.cone_waypoint_clearance < 0:
+        parser.error("--cone-waypoint-clearance must be nonnegative")
+    if args.cone_hover_tolerance <= 0:
+        parser.error("--cone-hover-tolerance must be positive")
     if args.transfer_speed <= 0 or args.insert_speed <= 0 or args.insert_tolerance <= 0:
         parser.error(
             "--transfer-speed, --insert-speed and --insert-tolerance must be positive"

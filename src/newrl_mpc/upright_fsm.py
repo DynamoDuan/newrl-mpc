@@ -443,6 +443,378 @@ class Approach:
         ), -1).reshape(-1)
 
 
+class ConeApproach:
+    """Smooth sequential base+EEF approach to a cone, then MPC.
+
+    The arm stows while the base follows a minimum-jerk path to a stand-off
+    from the cone. The EEF then follows a minimum-jerk path to a clearance
+    waypoint above the grasp point and down to a top-down pre-grasp hover pose
+    before handing off to MPC. Any non-arm contact with the cone fails the
+    attempt immediately: collection rejects such episodes, so there is no
+    point retrying inside the same episode.
+    """
+
+    def __init__(
+        self,
+        executor,
+        task: str,
+        seed: int,
+        grip_point: tuple[float, float, float],
+        *,
+        standoff: float = DEFAULT_STANDOFF,
+        walk_speed: float = DEFAULT_WALK_SPEED,
+        pregrasp_height: float = DEFAULT_PREGRASP_HEIGHT,
+        transfer_speed: float = DEFAULT_TRANSFER_SPEED,
+        approach_timeout: float = DEFAULT_APPROACH_TIMEOUT,
+        hover_tolerance: float = 0.10,
+        waypoint_clearance: float = 0.10,
+        body_sensor: str = "body_object_touch",
+    ) -> None:
+        self.executor = executor
+        self.task = task
+        self.seed = seed
+        self.device = executor.device
+        self.dt = float(executor.control_dt)
+        self.n = int(executor.num_envs)
+        if self.n != 1:
+            raise ValueError("ConeApproach is written for a single executor world")
+        self.grip_point = torch.as_tensor(
+            grip_point, dtype=torch.float32, device=self.device,
+        )
+        self.standoff = float(standoff)
+        self.walk_speed = float(walk_speed)
+        self.pregrasp_height = float(pregrasp_height)
+        self.transfer_speed = float(transfer_speed)
+        self.approach_timeout = float(approach_timeout)
+        self.hover_tolerance = float(hover_tolerance)
+        self.waypoint_clearance = float(waypoint_clearance)
+        if not 0.0 <= self.waypoint_clearance:
+            raise ValueError("waypoint_clearance must be nonnegative")
+        self.body_sensor = body_sensor
+
+        robot = executor.scene.entities["robot"]
+        (self.base_body,), _ = robot.find_bodies("base_link")
+        (self.wrist_body,), _ = robot.find_bodies("arm_link_wr1")
+        self.object_body = executor.scene.entities["object"].root_body_index(
+            executor.model,
+        )
+        self.joint_names = [name.rsplit("/", 1)[-1] for name in robot.joint_names]
+        self.arm_indices = torch.tensor(
+            [self.joint_names.index(name) for name in ARM_JOINTS],
+            device=self.device,
+        )
+        self.finger_joint = self.joint_names.index("arm_f1x")
+        self.arm = ArmKinematics(executor, GRASP_CENTER)
+        self.ik = ArmIK(self.arm, self.n)
+        self.stow6 = torch.tensor(
+            STOW_ARM[:6], dtype=torch.float32, device=self.device,
+        ).expand(self.n, -1).clone()
+        self.gravity_world = torch.tensor(
+            (0.0, 0.0, -GRAVITY), dtype=torch.float32, device=self.device,
+        ).expand(self.n, 3)
+        bounds = torch.tensor(SPOT_ARM_BOUNDS, dtype=torch.float32, device=self.device)
+        self.arm_low, self.arm_high = bounds[:, 0], bounds[:, 1]
+        self.arm_rate = torch.tensor(
+            ARM_RATE, dtype=torch.float32, device=self.device,
+        ) * self.dt
+        self.q_arm = self.stow6.clone()
+
+        self.phase = "walk"
+        self.phase_steps = 0
+        self.start_base_xy = None
+        self.start_yaw = None
+        self.target_base_xy = None
+        self.target_yaw = None
+        self.walk_duration = None
+        self.start_eef = None
+        self.start_quat = None
+        self.target_pointing = None
+        self.target_jaw = None
+        self.target_quat = None
+        self.local_hover = None
+        self.local_above = None
+        self.arm_duration = None
+        self.path_split = None
+        self.handoff_eef_distance: float | None = None
+        self.info = {
+            "task": task,
+            "seed": seed,
+            "standoff": self.standoff,
+            "walk_speed": self.walk_speed,
+            "pregrasp_height": self.pregrasp_height,
+            "transfer_speed": self.transfer_speed,
+            "approach_timeout": self.approach_timeout,
+            "waypoint_clearance": self.waypoint_clearance,
+            "handoff_step": None,
+            "handoff_s": None,
+            "handoff_eef_distance": None,
+            "handoff_base_error": None,
+            "handoff_yaw_error": None,
+            "handoff_duration": None,
+            "fail_reason": None,
+            "final_phase": self.phase,
+        }
+
+    def _body_touch(self, state: torch.TensorDict) -> bool:
+        try:
+            return bool(state[self.body_sensor, "loaded"].any())
+        except KeyError:
+            return False
+
+    def _fail(self, reason: str) -> None:
+        self.phase = FAIL
+        self.phase_steps = 0
+        self.info["final_phase"] = FAIL
+        self.info["fail_reason"] = reason
+        return None
+
+    def _world_grip(self, obj: torch.Tensor) -> torch.Tensor:
+        return obj[:3] + quat_rotate(obj[3:7].unsqueeze(0), self.grip_point.unsqueeze(0))[0]
+
+    def _target_worlds(self, obj: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Hover and clearance waypoint in world coordinates."""
+        obj_pos, obj_quat = obj[:3], obj[3:7]
+        hover_world = obj_pos + quat_rotate(obj_quat.unsqueeze(0), self.local_hover.unsqueeze(0))[0]
+        above_world = obj_pos + quat_rotate(obj_quat.unsqueeze(0), self.local_above.unsqueeze(0))[0]
+        return hover_world, above_world
+
+    def _begin_walk(self, base, obj, yaw_now) -> None:
+        self.target_base_xy, self.target_yaw = approach_pose(
+            base[:2], yaw_now, obj[:2], self.standoff, 0.0,
+        )
+        self.start_base_xy = base[:2].clone()
+        self.start_yaw = yaw_now.clone()
+        base_dist = (self.target_base_xy - self.start_base_xy).norm()
+        yaw_dist = wrap(self.target_yaw - self.start_yaw).abs()
+        # Minimum-jerk peak speed is 1.875 x the average. Give the base/yaw
+        # feedforward 70% of its command range so feedback can still track.
+        self.walk_duration = torch.maximum(
+            base_dist * (1.875 / (0.7 * self.walk_speed)),
+            yaw_dist * (1.875 / 0.7),
+        ).clamp_min(0.5).reshape(1)
+        self.info.update(
+            target_base=[float(v) for v in self.target_base_xy],
+            target_yaw=float(self.target_yaw),
+            walk_duration=float(self.walk_duration),
+        )
+
+    def _begin_hover(self, obj, base, wrist, joints) -> None:
+        measured = wrist[:3] + quat_rotate(wrist[3:7].unsqueeze(0), self.arm.center.unsqueeze(0))[0]
+        self.start_eef = measured.clone()
+        self.start_quat = wrist[3:7].clone()
+        up = base.new_tensor((0.0, 0.0, 1.0))
+        center = self._world_grip(obj)
+        hover = center + self.pregrasp_height * up
+        above = hover + self.waypoint_clearance * up
+        self.local_hover = quat_rotate_inverse(
+            obj[3:7].unsqueeze(0), (hover - obj[:3]).unsqueeze(0),
+        )[0]
+        self.local_above = quat_rotate_inverse(
+            obj[3:7].unsqueeze(0), (above - obj[:3]).unsqueeze(0),
+        )[0]
+        self.target_pointing = -up
+        radial = torch.cat((center[:2] - base[:2], center.new_zeros(1)))
+        if float(radial.norm()) < 1e-3:
+            radial = quat_rotate(base[3:7].unsqueeze(0), base.new_tensor((1.0, 0.0, 0.0)).unsqueeze(0))[0]
+        self.target_jaw = radial / radial.norm().clamp_min(1e-6)
+
+        from scipy.spatial.transform import Rotation
+
+        p0 = self.target_pointing.detach().cpu().numpy()
+        j0 = self.target_jaw.detach().cpu().numpy()
+        y0 = np.cross(j0, p0)
+        y0 = y0 / np.linalg.norm(y0)
+        matrix = np.stack((p0, y0, j0), axis=1)
+        self.target_quat = torch.as_tensor(
+            Rotation.from_matrix(matrix).as_quat(), dtype=wrist.dtype, device=self.device,
+        ).unsqueeze(0)
+        self.q_arm = joints[self.arm_indices][:6].unsqueeze(0).clone()
+
+        first = (above - measured).norm()
+        second = (hover - above).norm()
+        total = first + second
+        self.path_split = (first / total.clamp_min(1e-6)).clamp(0.2, 0.85).reshape(1)
+        self.arm_duration = (total / self.transfer_speed).clamp_min(0.5).reshape(1)
+        self.info.update(
+            hover_point=[float(v) for v in hover],
+            above_point=[float(v) for v in above],
+            hover_local=[float(v) for v in self.local_hover],
+            handoff_duration=float(self.walk_duration + self.arm_duration),
+            final_phase="hover",
+        )
+
+    @staticmethod
+    def _min_jerk(u: float) -> float:
+        return u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+
+    def step(
+        self, output: torch.TensorDict, current: torch.Tensor,
+    ) -> torch.Tensor | None:
+        state = output["physical_state"]
+        base = state["robot", "body_pose_w"][0, self.base_body]
+        wrist = state["robot", "body_pose_w"][0, self.wrist_body]
+        obj = state["object", "body_pose_w"][0, self.object_body]
+        joints = state["robot", "joint_pos"][0]
+        measured = wrist[:3] + quat_rotate(wrist[3:7].unsqueeze(0), self.arm.center.unsqueeze(0))[0]
+        yaw_now = quat_yaw(base[3:7])
+        body_touch = self._body_touch(state)
+        gravity = quat_rotate_inverse(base[3:7].unsqueeze(0), self.gravity_world)
+        finger_target = torch.full((1,), GRIPPER_OPEN, device=self.device)
+
+        if self.phase == "walk":
+            if self.target_base_xy is None:
+                self._begin_walk(base, obj, yaw_now)
+            elapsed = self.phase_steps * self.dt
+            duration = float(self.walk_duration[0])
+            if body_touch:
+                return self._fail("body touched object while walking")
+            if elapsed > duration + self.approach_timeout:
+                return self._fail("walk timed out")
+
+            u = min(elapsed / max(duration, 1e-6), 1.0)
+            s = self._min_jerk(u)
+            theta = wrap(self.target_yaw - self.start_yaw)
+            desired_xy = self.start_base_xy + s * (self.target_base_xy - self.start_base_xy)
+            desired_yaw = self.start_yaw + s * theta
+            base_error = (self.target_base_xy - base[:2]).norm()
+            target_yaw_error = wrap(self.target_yaw - yaw_now).abs()
+            if (
+                elapsed >= duration
+                and float(base_error) < ARRIVE_DISTANCE
+                and float(target_yaw_error) < ARRIVE_YAW
+            ):
+                self._begin_hover(obj, base, wrist, joints)
+                self.phase = "hover"
+                self.phase_steps = 0
+            else:
+                local_error = quat_rotate_inverse(
+                    base[3:7].unsqueeze(0),
+                    torch.cat((
+                        desired_xy - base[:2], torch.zeros_like(desired_xy[:1]),
+                    ), -1).unsqueeze(0),
+                )[0, :2]
+                ds_dt = 30.0 * u * u * (1.0 - u) * (1.0 - u) / max(duration, 1e-6)
+                delta_xy = self.target_base_xy - self.start_base_xy
+                feedforward = quat_rotate_inverse(
+                    base[3:7].unsqueeze(0),
+                    torch.cat((
+                        ds_dt * delta_xy, torch.zeros_like(desired_xy[:1]),
+                    ), -1).unsqueeze(0),
+                )[0, :2]
+                planar = feedforward + POSITION_GAIN * local_error
+                speed = planar.norm()
+                if float(speed) > self.walk_speed:
+                    planar = planar * (self.walk_speed / float(speed))
+                yaw_ff = ds_dt * float(theta)
+                velocity = torch.zeros((1, 3), device=self.device)
+                velocity[0, :2] = planar
+                velocity[0, 2] = (
+                    yaw_ff + YAW_GAIN * wrap(desired_yaw - yaw_now)
+                ).clamp(-1.0, 1.0)
+                joint_goal = torch.cat((self.stow6, finger_target[:, None]), -1)
+                arm_command = torch.cat((
+                    self.stow6 + self.arm.gravity_offset(joint_goal, gravity),
+                    finger_target[:, None],
+                ), -1).clamp(self.arm_low, self.arm_high)
+                return torch.cat((
+                    velocity.to(current.dtype), arm_command.to(current.dtype),
+                ), -1).reshape(-1)
+
+        if self.phase == "hover":
+            elapsed = self.phase_steps * self.dt
+            duration = float(self.arm_duration[0])
+            if body_touch:
+                return self._fail("body touched object while hovering")
+            if elapsed > duration + self.approach_timeout:
+                return self._fail("hover timed out")
+
+            u = min(elapsed / max(duration, 1e-6), 1.0)
+            s = self._min_jerk(u)
+            hover_world, above_world = self._target_worlds(obj)
+            split = float(self.path_split[0])
+            if s <= split:
+                q = s / max(split, 1e-6)
+                w = self._min_jerk(q)
+                eef_goal = self.start_eef + w * (above_world - self.start_eef)
+            else:
+                q = (s - split) / max(1.0 - split, 1e-6)
+                w = self._min_jerk(q)
+                eef_goal = above_world + w * (hover_world - above_world)
+
+            # Keep the gripper at the final top-down orientation through the
+            # EEF move, as the legacy approach does, so IK reaches the same
+            # joint branch that MPC expects instead of a slerped one.
+            pointing = self.target_pointing.unsqueeze(0)
+            jaw = self.target_jaw.unsqueeze(0)
+
+            eef_error = (measured - hover_world).norm()
+            base_error = (self.target_base_xy - base[:2]).norm()
+            target_yaw_error = wrap(self.target_yaw - yaw_now).abs()
+            if (
+                elapsed >= duration
+                and float(eef_error) < self.hover_tolerance
+                and float(base_error) < 2 * ARRIVE_DISTANCE
+                and float(target_yaw_error) < 2 * ARRIVE_YAW
+            ):
+                self.phase = MPC
+                self.phase_steps = 0
+                self.handoff_eef_distance = float(eef_error)
+                self.info["handoff_eef_distance"] = float(eef_error)
+                self.info["handoff_base_error"] = float(base_error)
+                self.info["handoff_yaw_error"] = float(target_yaw_error)
+                self.info["final_phase"] = MPC
+                return None
+
+            finger_now = joints[self.finger_joint][None].expand(1, 1)
+            q_base = quat_rotate_inverse(
+                base[3:7].unsqueeze(0), (eef_goal - base[:3]).unsqueeze(0),
+            )
+            p_base = quat_rotate_inverse(base[3:7].unsqueeze(0), pointing)
+            j_base = quat_rotate_inverse(base[3:7].unsqueeze(0), jaw)
+            q_ik, ik_error = self.ik.solve(
+                self.q_arm,
+                q_base,
+                p_base,
+                j_base,
+                offset=self.arm.gravity_offset(
+                    torch.cat((self.q_arm, finger_now), -1), gravity,
+                ),
+            )
+            self.q_arm = q_ik
+            arm_target = q_ik
+            joint_goal = torch.cat((arm_target, finger_target[:, None]), -1)
+            arm_command = torch.cat((
+                arm_target + self.arm.gravity_offset(joint_goal, gravity),
+                finger_target[:, None],
+            ), -1)
+            arm_command = arm_command.clamp(self.arm_low, self.arm_high)
+            previous = current[3:]
+            arm_command = (
+                previous + (arm_command - previous).clamp(-self.arm_rate, self.arm_rate)
+            ).clamp(self.arm_low, self.arm_high)
+            self.info["max_ik_error"] = max(
+                float(self.info.get("max_ik_error", 0.0)), float(ik_error.max()),
+            )
+            velocity = torch.zeros((1, 3), device=self.device)
+            return torch.cat((
+                velocity.to(current.dtype), arm_command.to(current.dtype),
+            ), -1).reshape(-1)
+
+        if self.phase in (MPC, FAIL):
+            return None
+
+        velocity = torch.zeros((1, 3), device=self.device)
+        joint_goal = torch.cat((self.stow6, finger_target[:, None]), -1)
+        arm_command = torch.cat((
+            self.stow6 + self.arm.gravity_offset(joint_goal, gravity),
+            finger_target[:, None],
+        ), -1).clamp(self.arm_low, self.arm_high)
+        self.info["final_phase"] = self.phase
+        return torch.cat((
+            velocity.to(current.dtype), arm_command.to(current.dtype),
+        ), -1).reshape(-1)
+
+
 @cache
 def tire_extents() -> tuple[float, float, float]:
     """Tire mesh inner radius, outer radius and half width from ``tire.npz``."""
